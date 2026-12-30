@@ -1,0 +1,19 @@
+# What this store publishes. See README.md.
+
+[store]
+name = "paperwoob-modules"
+maintainer = "paperwoob contributors"
+
+[upstream]
+# Modules are taken from woob's development branch, at the commits recorded in
+# store.lock.json, then patches/<module>/*.patch are applied.
+repository = "https://gitlab.com/woob/woob.git"
+branch = "master"
+# Only read to tell when a module can leave this store.
+official_store = "https://updates.woob.tech/3/main/"
+
+[modules]
+names = ["bouygues", "scaleway"]
+# Python libraries the paperwoob image provides to modules. A module that
+# starts to need another one fails the tests instead of failing at users'.
+requirements = ["woob", "python-jose"]

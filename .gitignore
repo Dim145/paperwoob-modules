@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+/site/
+.DS_Store
+.idea/
+.vscode/
+
+# Never commit a private key
+*.asc
+*.key
+*.pgp
+secring*
+*.gpg
+!/keyring/trusted.gpg

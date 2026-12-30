@@ -1,0 +1,63 @@
+name: Publish the store
+
+on:
+  push:
+    branches: [main]
+    paths: ["modules/**", "keyring/**", "store.toml", "store.lock.json", "tools/store.py"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  # The only job that sees the signing key: it waits for an approval (environment
+  # "signing"), runs no module code and installs nothing.
+  sign:
+    name: Build and sign
+    needs: ci
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tools/store.py build site
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.STORE_SIGNING_KEY }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          trap 'gpgconf --kill all; rm -rf "$GNUPGHOME"' EXIT
+          gpg --batch --quiet --import <<<"$SIGNING_KEY"
+          python3 tools/store.py sign site
+      - name: Verify as a client does
+        run: python3 tools/store.py verify site | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}modules.list
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

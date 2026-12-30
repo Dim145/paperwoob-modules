@@ -1,0 +1,12 @@
+{
+  "bouygues": {
+    "commit": "851379c409ceeb66e3e99a6f3b26881f8d3f469a",
+    "version": "202612301723",
+    "sha256": "e03013b250044b3b35bf44f7ce548580d45589786b883fa826494c7fbdea139a"
+  },
+  "scaleway": {
+    "commit": "851379c409ceeb66e3e99a6f3b26881f8d3f469a",
+    "version": "202612301728",
+    "sha256": "eca7ffb4e5d7fd246c53a70adc30ce31c58f194e9f8e500bfc0d4f6888f3693a"
+  }
+}

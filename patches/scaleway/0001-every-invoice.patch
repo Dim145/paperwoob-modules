@@ -1,0 +1,121 @@
+Read every invoice, including those without a due date.
+
+The billing API (v2beta1, see scaleway-sdk-go) may return null for each date
+and amount: datetime.fromisoformat(None) stopped the synchronisation. It is
+paginated with page and page_size (per_page is not one of its parameters) and
+only the first page was read. The decimal precision of 6 digits, set for the whole process,
+rounded amounts from 10,000.00.
+
+To be proposed to woob; remove this patch once it is merged there.
+
+--- a/modules/scaleway/browser.py
++++ b/modules/scaleway/browser.py
+@@ -14,6 +14,9 @@
+ #
+ # You should have received a copy of the GNU Lesser General Public License
+ # along with this woob module. If not, see <http://www.gnu.org/licenses/>.
++#
++# Modified by the paperwoob contributors on 2026-12-30: missing dates and
++# amounts, every page of invoices, amounts no longer rounded to 6 digits.
+ 
+ import base64
+ import decimal
+@@ -22,16 +25,31 @@
+ import requests
+ 
+ from woob.browser import URL, LoginBrowser, StatesMixin
++from woob.capabilities.base import NotAvailable
+ from woob.capabilities.bill import Bill, Subscription
+ 
+ 
++def parse_date(value):
++    # Every date of an invoice is optional in the API.
++    return datetime.fromisoformat(value) if value else NotAvailable
++
++
++def parse_money(value):
++    # Cf https://pkg.go.dev/github.com/scaleway/scaleway-sdk-go/scw#Money for detail on expressing amounts
++    # NB: using `decimal` to remove rounding errors etc...
++    if not value:
++        return NotAvailable
++    return decimal.Decimal(value["units"]) + decimal.Decimal(value["nanos"]) / decimal.Decimal("1000000000")
++
++
+ class ScalewayBrowser(LoginBrowser, StatesMixin):
+     BASEURL = "https://api.scaleway.com"
+     TIMEOUT = 60
++    PAGE_SIZE = 50
+ 
+     login = URL(r"/account/v1/jwt")
+     apikey = URL(r"iam/v1alpha1/api-keys/(?P<accessKey>*)")
+-    invoices = URL(r"/billing/v2beta1/invoices\?page=1&per_page=10")
++    invoices = URL(r"/billing/v2beta1/invoices")
+ 
+     def __init__(self, config, *args, **kwargs):
+         super().__init__("login", "password", *args, **kwargs)
+@@ -52,42 +70,41 @@
+         sub.subscriber = sub.label = result["description"]
+         yield sub
+ 
++    def iter_invoices(self):
++        page = 1
++        seen = 0
++        while True:
++            self.invoices.go(params={"page": page, "page_size": self.PAGE_SIZE})
++            result = self.response.json()
++            yield from result["invoices"]
++            seen += len(result["invoices"])
++            if not result["invoices"] or seen >= result["total_count"]:
++                return
++            page += 1
++
+     def iter_documents(self, subscription=""):
+-        self.invoices.go()
+-        result = self.response.json()
+-        for invoice in result["invoices"]:
++        for invoice in self.iter_invoices():
+             if invoice["state"] in ["draft", "outdated"]:
+                 continue
+-            ctx = decimal.getcontext()
+-            decimal.getcontext().prec = 6
+             bouleEt = Bill()
+-            bouleEt.currency = invoice["total_taxed"]["currency_code"]
+-            bouleEt.startdate = datetime.fromisoformat(invoice["start_date"])
+-            bouleEt.finishdate = datetime.fromisoformat(invoice["stop_date"])
+-            bouleEt.duedate = datetime.fromisoformat(invoice["due_date"])
+-            bouleEt.date = datetime.fromisoformat(invoice["issued_date"])
++            bouleEt.currency = (invoice["total_taxed"] or {}).get("currency_code", NotAvailable)
++            bouleEt.startdate = parse_date(invoice["start_date"])
++            bouleEt.finishdate = parse_date(invoice["stop_date"])
++            bouleEt.duedate = parse_date(invoice["due_date"])
++            bouleEt.date = parse_date(invoice["issued_date"])
+             bouleEt.id = invoice["id"]
+-            # Cf https://pkg.go.dev/github.com/scaleway/scaleway-sdk-go/scw#Money for detail on expressing amounts
+-            # NB: using `decimal` to remove rounding errors etc...
+-            bouleEt.total_price = decimal.Decimal(invoice["total_taxed"]["units"]) + decimal.Decimal(
+-                invoice["total_taxed"]["nanos"]
+-            ) / decimal.Decimal("1000000000")
+-            bouleEt.vat = decimal.Decimal(invoice["total_tax"]["units"]) + decimal.Decimal(
+-                invoice["total_tax"]["nanos"]
+-            ) / decimal.Decimal("1000000000")
+-            bouleEt.pre_tax_price = decimal.Decimal(invoice["total_untaxed"]["units"]) + decimal.Decimal(
+-                invoice["total_untaxed"]["nanos"]
+-            ) / decimal.Decimal("1000000000")
++            bouleEt.total_price = parse_money(invoice["total_taxed"])
++            bouleEt.vat = parse_money(invoice["total_tax"])
++            bouleEt.pre_tax_price = parse_money(invoice["total_untaxed"])
+             bouleEt.url = f"https://api.scaleway.com/billing/v2beta1/invoices/{bouleEt.id}/download"
+             bouleEt.format = "pdf"
+             bouleEt.label = "{} invoice {} #{} - {} - {}".format(
+-                bouleEt.date.strftime("%Y%m%d"),
++                bouleEt.date.strftime("%Y%m%d") if bouleEt.date else "undated",
+                 invoice["seller_name"],
+                 invoice["number"],
+                 invoice["organization_name"],
+-                bouleEt.startdate.strftime("%Y-%m"),
++                bouleEt.startdate.strftime("%Y-%m") if bouleEt.startdate else "no period",
+             )
+-            decimal.setcontext(ctx)
+             yield bouleEt
+ 
+     def download_document(self, document):

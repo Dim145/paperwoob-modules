@@ -1,0 +1,53 @@
+# Development tools only: the store itself (tools/store.py) needs nothing but
+# Python, git and GnuPG.
+[project]
+name = "paperwoob-modules"
+version = "0"
+description = "Signed store of woob modules for paperwoob."
+license = "MIT AND LGPL-3.0-or-later"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=1.18",
+    "pytest>=8.4",
+    "ruff>=0.14",
+    "woob==3.7",        # the version in the paperwoob image: change both together
+]
+
+[tool.uv]
+package = false
+python-downloads = "manual"
+# Supply-chain cooldown: never resolve a release younger than 7 days.
+exclude-newer = "7 days"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["modules"] # woob's code: kept as it is
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "RUF", "N", "PTH", "BLE", "PL"]
+ignore = ["PLR0913", "PLR2004"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S603", "S607"]
+# Fixed commands without a shell (git, gpg, gpgv); https:// checked before use.
+"tools/store.py" = ["S310", "S603", "S607"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["tools", "tests"]
+mypy_path = ["tools", "tests/stubs"]
+
+[[tool.mypy.overrides]]
+module = ["woob.*", "woob_modules.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["tools", "tests/stubs"]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

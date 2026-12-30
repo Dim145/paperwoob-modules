@@ -1,0 +1,112 @@
+name: Follow woob
+
+# Twice a month, and on demand (Actions > Follow woob > Run workflow): proposes
+# the changes woob made to our modules in a pull request. Nothing reaches users
+# before that pull request is merged and the publication approved.
+on:
+  schedule:
+    - cron: "17 5 1,15 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+jobs:
+  # Runs woob's new code (tests), so it gets no write access and no secret.
+  check:
+    name: Fetch and test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      commit: ${{ steps.sync.outputs.commit }}
+    env:
+      UV_FROZEN: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: sync
+        run: python3 tools/store.py sync
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.sync.outputs.changed == 'true'
+      - name: Tests with the modules of the new commit
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          uv python install 3.13
+          uv sync --python 3.13
+          uv run pytest
+
+  # Has write access, so it never runs module code: it copies the commit that
+  # was just tested again with tools/store.py.
+  propose:
+    name: Open the pull request
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # push the branch sync/upstream
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tools/store.py sync --commit "$COMMIT" --summary "$RUNNER_TEMP/body.md"
+          {
+            echo
+            echo "Tests passed on these files: $RUN"
+            echo
+            echo "Read the changes before merging: this code receives website credentials."
+          } >>"$RUNNER_TEMP/body.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create sync/upstream
+          git add modules store.lock.json
+          git commit --message "Update modules from woob ${COMMIT:0:8}"
+          git push --force origin sync/upstream
+          title="Update modules from woob"
+          number="$(gh pr list --head sync/upstream --state open --json number --jq '.[0].number')"
+          if [[ -n "$number" ]]; then
+            gh pr edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base main --head sync/upstream --title "$title" \
+              --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  # Our copy hides the official one, so a module must not stay here for nothing.
+  official:
+    name: Modules woob has published
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: official
+        run: python3 tools/store.py official
+      - name: Say so in an issue
+        if: steps.official.outputs.modules != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODULES: ${{ steps.official.outputs.modules }}
+        run: |
+          title="Modules now in the official store: $MODULES"
+          open="$(gh issue list --state open --limit 200 --json title --jq '.[].title')"
+          if ! grep --quiet --line-regexp --fixed-strings -- "$title" <<<"$open"; then
+            gh issue create --title "$title" --body "The official woob store now serves the same files. \
+          Remove these modules from store.toml, run 'python3 tools/store.py sync', and merge."
+          fi
