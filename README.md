@@ -15,9 +15,11 @@ publishes the same files.
 | Module | Why it is here |
 |---|---|
 | `bouygues` | Login fixed by woob on 2026-11-08, not published in its store |
+| `payfit` | Our patch: PayFit's current login (password, then a code by e-mail, SMS or application) and its current API; woob's version no longer works |
 | `scaleway` | Our patch: invoices without a due date, every page of invoices, exact amounts from 10,000 |
 
-Neither has been checked with a real account yet.
+`payfit` was checked with a real account on 2026-12-30 (one employer, code of an
+authentication application). The others have not been yet.
 
 ## Use it in paperwoob
 
@@ -66,6 +68,7 @@ Needs git, GnuPG, Python 3.12 or later and, for the tests, `uv sync`.
 |---|---|
 | Follow another module | Add it to `store.toml`, run `python3 tools/store.py sync` |
 | Fix a module | Add `patches/<module>/NNNN-name.patch` (paths from the root, `a/modules/...`), run `python3 tools/store.py sync --keep-upstream`, propose the fix to woob |
+| Try a module with your own account, before it is published | `scripts/try-module.sh MODULE` (on your computer only, with a paperwoob checkout next to this repository) |
 | Drop a module | Remove it from `store.toml`, delete its patches, run `sync` |
 | Check everything | `uv run pytest` and `python3 tools/store.py check` |
 

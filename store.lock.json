@@ -4,6 +4,11 @@
     "version": "202612301723",
     "sha256": "e03013b250044b3b35bf44f7ce548580d45589786b883fa826494c7fbdea139a"
   },
+  "payfit": {
+    "commit": "851379c409ceeb66e3e99a6f3b26881f8d3f469a",
+    "version": "202612302151",
+    "sha256": "5afbc9a565b7aba873fe3e5ff3d83d9fed1af470be3c38485141a5412ae1ebad"
+  },
   "scaleway": {
     "commit": "851379c409ceeb66e3e99a6f3b26881f8d3f469a",
     "version": "202612301728",

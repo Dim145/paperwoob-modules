@@ -13,7 +13,7 @@ branch = "master"
 official_store = "https://updates.woob.tech/3/main/"
 
 [modules]
-names = ["bouygues", "scaleway"]
+names = ["bouygues", "payfit", "scaleway"]
 # Python libraries the paperwoob image provides to modules. A module that
 # starts to need another one fails the tests instead of failing at users'.
 requirements = ["woob", "python-jose"]
