@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dim145 <50747004+Dim145@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:07:46 +0100
+Subject: [PATCH 2/3] fix(scaleway): read every page of invoices
+
+Only the first page was requested. The API is paginated with page and
+page_size: per_page is not one of its parameters.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modules/scaleway/browser.py            | 20 ++++++++++++++++----
+ modules/scaleway/tests/test_browser.py |  9 +++++++++
+ 2 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/modules/scaleway/browser.py b/modules/scaleway/browser.py
+index 89e5c12..8c0f7c3 100644
+--- a/modules/scaleway/browser.py
++++ b/modules/scaleway/browser.py
+@@ -17,6 +17,7 @@
+ 
+ import base64
+ import decimal
++from collections.abc import Iterator
+ from datetime import datetime
+ from typing import Any
+ 
+@@ -48,10 +49,11 @@ def parse_money(value: dict[str, Any] | None) -> Any:
+ class ScalewayBrowser(LoginBrowser, StatesMixin):
+     BASEURL = "https://api.scaleway.com"
+     TIMEOUT = 60
++    PAGE_SIZE = 50
+ 
+     login = URL(r"/account/v1/jwt")
+     apikey = URL(r"iam/v1alpha1/api-keys/(?P<accessKey>*)")
+-    invoices = URL(r"/billing/v2beta1/invoices\?page=1&per_page=10")
++    invoices = URL(r"/billing/v2beta1/invoices")
+ 
+     def __init__(self, config, *args, **kwargs):
+         super().__init__("login", "password", *args, **kwargs)
+@@ -72,10 +74,20 @@ def get_subscription_list(self):
+         sub.subscriber = sub.label = result["description"]
+         yield sub
+ 
++    def iter_invoices(self) -> Iterator[dict[str, Any]]:
++        page = 1
++        seen = 0
++        while True:
++            self.invoices.go(params={"page": page, "page_size": self.PAGE_SIZE})
++            result = self.response.json()
++            yield from result["invoices"]
++            seen += len(result["invoices"])
++            if not result["invoices"] or seen >= result["total_count"]:
++                return
++            page += 1
++
+     def iter_documents(self, subscription=""):
+-        self.invoices.go()
+-        result = self.response.json()
+-        for invoice in result["invoices"]:
++        for invoice in self.iter_invoices():
+             if invoice["state"] in ["draft", "outdated"]:
+                 continue
+             ctx = decimal.getcontext()
+diff --git a/modules/scaleway/tests/test_browser.py b/modules/scaleway/tests/test_browser.py
+index 3e7f20c..2cbea12 100644
+--- a/modules/scaleway/tests/test_browser.py
++++ b/modules/scaleway/tests/test_browser.py
+@@ -83,3 +83,12 @@ def test_every_date_and_amount_is_optional(self) -> None:
+     def test_drafts_are_skipped(self) -> None:
+         documents = self.documents(invoice(1, state="draft"), invoice(2, state="outdated"), invoice(3))
+         self.assertEqual([document.id for document in documents], ["invoice-3"])
++
++    def test_every_page_is_read(self) -> None:
++        documents = self.documents(*(invoice(number) for number in range(120)))
++        self.assertEqual(len({document.id for document in documents}), 120)
++        self.assertEqual(self.pages, [1, 2, 3])
++
++    def test_no_invoice(self) -> None:
++        self.assertEqual(self.documents(), [])
++        self.assertEqual(self.pages, [1])

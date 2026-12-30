@@ -18,8 +18,8 @@ publishes the same files.
 | `payfit` | Our patch: PayFit's current login (password, then a code by e-mail, SMS or application) and its current API; woob's version no longer works |
 | `scaleway` | Our patch: invoices without a due date, every page of invoices, exact amounts from 10,000 |
 
-`payfit` was checked with a real account on 2026-12-30 (one employer, code of an
-authentication application). The others have not been yet.
+Checked with a real account on 2026-12-30: `payfit` (one employer, code of an
+authentication application) and `scaleway`. `bouygues` has not been yet.
 
 ## Use it in paperwoob
 

@@ -1,0 +1,1102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dim145 <50747004+Dim145@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:10:35 +0100
+Subject: [PATCH] fix(payfit): support the current login and API
+
+PayFit closed the API used so far (every endpoint of the module answers 403)
+and moved its login to Auth0. The module now follows its web application:
+
+- authorization code with PKCE on login.payfit.com: e-mail, password, then a
+  code by e-mail, SMS, phone call or authentication application when PayFit
+  asks for one;
+- the refresh token and the cookies are stored, so that next runs need neither
+  password nor code as long as PayFit accepts them;
+- tokens are for one employer: another one is selected by a new authorization
+  request, which must carry the whole entry of the list of accounts;
+- payslips and their files come from the endpoints of the employee space. The
+  date of a document is now the last day of its month.
+
+Logins through Google or a company are not supported.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modules/payfit/browser.py            | 349 ++++++++++++++++----
+ modules/payfit/module.py             |  17 +-
+ modules/payfit/pages.py              | 142 ++++++--
+ modules/payfit/requirements.txt      |   2 +-
+ modules/payfit/tests/__init__.py     |   0
+ modules/payfit/tests/test_browser.py | 470 +++++++++++++++++++++++++++
+ 6 files changed, 874 insertions(+), 106 deletions(-)
+ create mode 100644 modules/payfit/tests/__init__.py
+ create mode 100644 modules/payfit/tests/test_browser.py
+
+diff --git a/modules/payfit/browser.py b/modules/payfit/browser.py
+index a95b196..ae5f434 100644
+--- a/modules/payfit/browser.py
++++ b/modules/payfit/browser.py
+@@ -15,82 +15,305 @@
+ # You should have received a copy of the GNU Lesser General Public License
+ # along with this woob module. If not, see <http://www.gnu.org/licenses/>.
+ 
+-import hashlib
+-import hmac
++import json
++import time
++from collections.abc import Iterator
++from secrets import token_urlsafe
++from typing import Any, NoReturn
++from urllib.parse import parse_qsl, urljoin, urlsplit
+ 
+-from woob.browser import URL, LoginBrowser, need_login
++from requests import Response
++
++from woob.browser import URL, need_login
+ from woob.browser.exceptions import ClientError
+-from woob.exceptions import BrowserIncorrectPassword
++from woob.browser.mfa import TwoFactorBrowser
++from woob.browser.pages import Page
++from woob.capabilities.bill import Document, Subscription
++from woob.exceptions import (
++    ActionNeeded,
++    AuthMethodNotImplemented,
++    BrowserIncorrectPassword,
++    BrowserUnavailable,
++    CaptchaQuestion,
++    OfflineOTPQuestion,
++    OTPSentType,
++    SentOTPQuestion,
++)
++from woob.tools.pkce import PKCEData
++
++from .pages import AccountsPage, FileLinkPage, LoginPage, PayslipsPage
++
++
++AUTH_URL = "https://login.payfit.com"
++APP_URL = "https://app.payfit.com"
++# Public identifier of PayFit's web application.
++CLIENT_ID = "6cniDP8MgkConfXsyoKpF80aYtpVFtSY"
++
++# What the login screens say about the browser: no passkey, no security key.
++CAPABILITIES = {
++    "js-available": "true",
++    "is-brave": "false",
++    "webauthn-available": "false",
++    "webauthn-platform-available": "false",
++    "allow-passkeys": "false",
++}
++
++SENT_CODES = {
++    "mfa-email-challenge": (OTPSentType.EMAIL, "Code sent by PayFit by e-mail"),
++    "mfa-sms-challenge": (OTPSentType.SMS, "Code sent by PayFit by SMS"),
++    "mfa-voice-challenge": (OTPSentType.PHONE_CALL, "Code given by PayFit by phone"),
++}
++APP_CODE = "mfa-otp-challenge"
+ 
+-from .pages import CategoryPage, DocumentsPage, UserAccountsPage, UserInfoPage
++# Errors trying again cannot solve: too many attempts, leaked password.
++BLOCKING_ERRORS = ("user-blocked", "ip-blocked", "same-user-login", "password-breached")
+ 
++MAX_REDIRECTS = 10
++MAX_SCREENS = 10
+ 
+-class PayFitBrowser(LoginBrowser):
++
++class PayFitBrowser(TwoFactorBrowser):
+     BASEURL = "https://api.payfit.com/"
+ 
+-    login = URL("/auth/signin")
+-    user_accounts = URL("/auth/accounts", UserAccountsPage)
+-    user_info = URL("/hr/user/info", UserInfoPage)
+-    update_current_account = URL("/auth/updateCurrentAccount")
+-    category_info = URL("/files/category", CategoryPage)
+-    documents = URL("/files/files", DocumentsPage)
+-    download = URL(r"/files/file/(?P<id>\w+)\?attachment=1")
+-
+-    def do_login(self):
+-        mac = hmac.new(self.password.encode(), msg=b"", digestmod=hashlib.sha256)
+-        password = mac.hexdigest()
+-
+-        data = {
+-            "email": self.username,
+-            "password": password,
+-            "remember": False,
+-        }
++    accounts = URL(r"/individuals-bff/accounts$", AccountsPage)
++    payslips = URL(r"/payroll-bff/employee-space/payslip/definitive", PayslipsPage)
++    file_link = URL(r"/files/file/(?P<file_id>[^/?]+)/presigned-url", FileLinkPage)
++
++    # PayFit decides whether a code is needed.
++    HAS_CREDENTIALS_ONLY = True
++
++    # The access token is short-lived: the refresh token gives a new one.
++    __states__ = ("refresh_token", "account")
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.AUTHENTICATION_METHODS = {"code": self.handle_code}
++        self.access_token = None
++        self.expires_at = 0
++        self.refresh_token = None
++        # Employer the tokens were asked for: its entry in PayFit's list of accounts.
++        self.account = None
++        # Login in progress: what was sent to /authorize, screen asking a code.
++        self.attempt = None
++        self.challenge = None
+ 
++    @property
++    def logged(self) -> bool:
++        return self.challenge is None and self.access_token is not None and time.time() < self.expires_at - 60
++
++    def locate_browser(self, state: dict[str, Any]) -> None:
++        # The last address is an API call: nothing to go back to.
++        pass
++
++    def clear_init_cookies(self) -> None:
++        # Cookies hold PayFit's session and "remember this browser".
++        pass
++
++    def raise_for_status(self, response: Response) -> None:
++        # A refused password or code is a login screen with an HTTP 400.
++        if response.url.startswith(f"{AUTH_URL}/u/") and 400 <= response.status_code < 500:
++            return
++        super().raise_for_status(response)
++
++    # Login
++
++    def init_login(self) -> None:
++        self.challenge = None
++        if not self.renew_tokens():
++            self.sign_in()
++
++    def renew_tokens(self) -> bool:
++        if not self.refresh_token:
++            return False
+         try:
+-            self.login.go(json=data)
++            self.request_tokens(self.account, grant_type="refresh_token", refresh_token=self.refresh_token)
+         except ClientError as e:
+-            if e.response.status_code == 400:
+-                json_response = e.response.json()
+-                error_message = json_response.get("error", "")
+-                if "password_or_email" in error_message:
+-                    raise BrowserIncorrectPassword(error_message)
+-                raise AssertionError(f"unhandled error at login: {error_message}")
+-            raise
++            if e.response.status_code not in (400, 401, 403):
++                raise
++            self.logger.info("PayFit no longer accepts the stored session")
++            self.refresh_token = self.account = None
++            return False
++        return True
+ 
+-    @need_login
+-    def iter_subscription(self):
+-        self.user_accounts.go()
+-
+-        for company_id, employee_id in self.page.iter_company_and_employee_ids():
+-            params = {
+-                "companyId": company_id,
+-                "employeeId": employee_id,
+-            }
+-            # CAUTION: stateful website, we have to select the current account
+-            self.update_current_account.go(params=params)
+-            self.user_info.go(method="POST")
+-            yield self.page.get_subscription(company_id=company_id, employee_id=employee_id)
++    def sign_in(self, account: dict[str, Any] | None = None) -> None:
++        """Log in, for one employer if ``account`` is given.
+ 
+-    @need_login
+-    def iter_documents(self, subscription):
++        Without employer, the tokens only give the list of accounts. PayFit's
++        session cookie, when still valid, skips every screen.
++        """
++        pkce = PKCEData.build()
++        self.attempt = {"account": account, "state": token_urlsafe(32), "verifier": pkce.verifier}
+         params = {
+-            "companyId": subscription._company_id,
+-            "employeeId": subscription._employee_id,
++            "client_id": CLIENT_ID,
++            "audience": self.BASEURL.rstrip("/"),
++            "redirect_uri": APP_URL,
++            "scope": "openid profile email offline_access",
++            "response_type": "code",
++            "response_mode": "query",
++            "state": self.attempt["state"],
++            "code_challenge": pkce.challenge,
++            "code_challenge_method": pkce.method,
++            **self.account_choice(account),
+         }
+-        # select the current account to get its documents
+-        self.update_current_account.go(params=params)
++        self.go_through_screens(self.open_screen(f"{AUTH_URL}/authorize", params=params))
+ 
+-        params = {
+-            "name": "payslip",  # get a 400 response code without this
+-            "country": subscription._country,  # get an empty response when call documents URL without this
+-        }
+-        self.category_info.go(params=params)
+-        category_id = self.page.get_category_id()
++    def account_choice(self, account: dict[str, Any] | None) -> dict[str, str]:
++        if not account:
++            return {}
++        # The whole entry of the list: PayFit ignores anything else silently.
++        return {"accountChoice": json.dumps(account, separators=(",", ":"))}
+ 
+-        data = {
+-            "employeeIds": [subscription._employee_id],
+-            "companyIds": [subscription._company_id],
+-            "categoryIds": [category_id],
+-        }
+-        self.documents.go(json=data)
+-        return self.page.iter_documents()
++    def open_screen(self, url: str, **kwargs: Any) -> LoginPage | None:
++        """Return the next login screen, or None once the login is complete."""
++        for _ in range(MAX_REDIRECTS):
++            response = self.open(url, allow_redirects=False, **kwargs)
++            if not response.is_redirect:
++                return LoginPage(self, response)
++
++            url, kwargs = urljoin(response.url, response.headers["Location"]), {}
++            target = urlsplit(url)
++            origin = f"{target.scheme}://{target.netloc}"
++            if origin == APP_URL:
++                self.finish_login(dict(parse_qsl(target.query)))
++                return None
++            if origin != AUTH_URL:
++                raise AuthMethodNotImplemented(
++                    f"PayFit sends this account to another login service ({target.netloc}), which is not supported"
++                )
++        raise BrowserUnavailable("PayFit's login redirects endlessly")
++
++    def go_through_screens(self, page: LoginPage | None) -> None:
++        for _ in range(MAX_SCREENS):
++            if page is None:
++                return
++            page = self.open_screen(page.url, data=self.answer(page))
++        raise BrowserUnavailable("PayFit's login does not end")
++
++    def answer(self, page: LoginPage) -> dict[str, str]:
++        """What to send to a login screen."""
++        screen = page.screen
++        self.check_screen(page)
++        fields = page.get_fields()
++        if screen == "login-identifier":
++            return {**fields, "username": self.username, **CAPABILITIES}
++        if screen == "login-password":
++            return {**fields, "username": self.username, "password": self.password, **CAPABILITIES}
++        if screen == "mfa-detect-browser-capabilities":
++            return {"action": "pick-authenticator", **fields, **CAPABILITIES}
++        if screen == APP_CODE or screen in SENT_CODES:
++            self.ask_code(page)
++        if "enroll" in screen:
++            raise ActionNeeded("PayFit asks to set up its two-step verification: log in once on its website")
++        raise AuthMethodNotImplemented(f"PayFit shows a login screen this module does not know: {screen}")
++
++    def check_screen(self, page: LoginPage) -> None:
++        """Raise the error a login screen shows, if any."""
++        code, message = page.get_error()
++        message = message or f"PayFit refused the login ({code})"
++        if code:
++            if code in BLOCKING_ERRORS:
++                raise ActionNeeded(message)
++            if page.screen == APP_CODE or page.screen in SENT_CODES:
++                raise BrowserIncorrectPassword(message, bad_fields=["code"])
++            if code.startswith("wrong-") or code in ("invalid-email-format", "invalid-username"):
++                raise BrowserIncorrectPassword(message, bad_fields=["login", "password"])
++            raise BrowserUnavailable(message)
++        if page.has_captcha():
++            raise CaptchaQuestion()
++        if page.response.status_code >= 400:
++            raise BrowserUnavailable(f"PayFit's login failed on {page.screen} (HTTP {page.response.status_code})")
++
++    def ask_code(self, page: LoginPage) -> NoReturn:
++        self.check_interactive()
++        self.challenge = page
++        if page.screen == APP_CODE:
++            raise OfflineOTPQuestion("code", message="Code shown by your authentication application for PayFit")
++        medium, message = SENT_CODES[page.screen]
++        raise SentOTPQuestion("code", medium_type=medium, message=message)
++
++    def handle_code(self) -> None:
++        page, self.challenge = self.challenge, None
++        code = "".join(self.config["code"].get().split())
++        self.config["code"].set(self.config["code"].default)  # valid once
++        if page is None:
++            raise BrowserIncorrectPassword("PayFit no longer waits for this code", bad_fields=["code"])
++
++        data = {**page.get_fields(), "code": code, "action": "default"}
++        if page.can_remember_browser():
++            data["rememberBrowser"] = "true"
++        self.go_through_screens(self.open_screen(page.url, data=data))
++
++    def finish_login(self, answer: dict[str, str]) -> None:
++        attempt, self.attempt = self.attempt, None
++        if "error" in answer:
++            raise BrowserUnavailable(f"PayFit refused the login: {answer.get('error_description') or answer['error']}")
++        if answer.get("state") != attempt["state"] or not answer.get("code"):
++            raise BrowserUnavailable("PayFit's login ended with an unexpected answer")
++        self.request_tokens(
++            attempt["account"],
++            grant_type="authorization_code",
++            code=answer["code"],
++            code_verifier=attempt["verifier"],
++        )
++
++    def request_tokens(self, account: dict[str, Any] | None, **data: str) -> None:
++        response = self.open(
++            f"{AUTH_URL}/oauth/token",
++            data={"client_id": CLIENT_ID, "redirect_uri": APP_URL, **data, **self.account_choice(account)},
++        )
++        tokens = response.json()
++        self.access_token = tokens["access_token"]
++        self.expires_at = time.time() + tokens.get("expires_in", 0)
++        # Each refresh token may be usable once: keep the last one received.
++        self.refresh_token = tokens.get("refresh_token", self.refresh_token)
++        self.account = account
++
++    # Documents
++
++    def call(self, url: URL, headers: dict[str, str] | None = None, **kwargs: Any) -> Page:
++        # The token goes to the API only, never to the storage serving the files.
++        headers = {"Accept": "application/json", "Authorization": f"Bearer {self.access_token}", **(headers or {})}
++        return url.go(headers=headers, **kwargs)
++
++    def call_as_employee(self, account: dict[str, Any], url: URL, **kwargs: Any) -> Page:
++        """PayFit's tokens are for one employer at a time."""
++        # The rest of the entry changes every month.
++        if self.account is None or self.account["account"] != account["account"]:
++            self.sign_in(account)
++        try:
++            return self.call(url, **kwargs)
++        except ClientError as e:
++            if e.response.status_code != 401:
++                raise
++        # A renewed token may have lost the employer.
++        self.sign_in(account)
++        try:
++            return self.call(url, **kwargs)
++        except ClientError as e:
++            if e.response.status_code != 401:
++                raise
++            raise BrowserUnavailable("PayFit does not open the space of this employee")
++
++    @need_login
++    def iter_subscription(self) -> Iterator[Subscription]:
++        return self.call(self.accounts).iter_subscriptions()
++
++    @need_login
++    def iter_documents(self, subscription: Subscription) -> Iterator[Document]:
++        account = subscription._account
++        page = self.call_as_employee(account, self.payslips, params={"employeeId": account["account"]["employeeId"]})
++        return page.iter_documents(subscription)
++
++    @need_login
++    def download_document(self, document: Document) -> bytes:
++        page = self.call_as_employee(
++            document._account,
++            self.file_link,
++            file_id=document._file_id,
++            params={"attachment": "1"},
++            headers={"x-payfit-company-id": document._account["account"]["companyId"]},
++        )
++        content = self.open(page.get_link(), referrer=False).content
++        if b"%PDF-" not in content[:1024]:
++            raise BrowserUnavailable("PayFit did not send a PDF file")
++        return content
+diff --git a/modules/payfit/module.py b/modules/payfit/module.py
+index e4e0492..d9e9eef 100644
+--- a/modules/payfit/module.py
++++ b/modules/payfit/module.py
+@@ -25,7 +25,7 @@
+     SubscriptionNotFound,
+ )
+ from woob.tools.backend import BackendConfig, Module
+-from woob.tools.value import ValueBackendPassword
++from woob.tools.value import ValueBackendPassword, ValueTransient
+ 
+ from .browser import PayFitBrowser
+ 
+@@ -44,13 +44,15 @@ class PayFitModule(Module, CapDocument):
+     CONFIG = BackendConfig(
+         ValueBackendPassword("login", label="Your Email address", masked=False, regexp=".+@.+"),
+         ValueBackendPassword("password", label="Password"),
++        ValueTransient("code", regexp=r"\s*(\d\s*){6}"),
++        ValueTransient("request_information"),
+     )
+ 
+-    document_types = (DocumentTypes.PAYSLIP,)
++    accepted_document_types = (DocumentTypes.PAYSLIP,)
+     document_categories = {DocumentCategory.SAFE_DEPOSIT_BOX}
+ 
+     def create_default_browser(self):
+-        return self.create_browser(self.config["login"].get(), self.config["password"].get())
++        return self.create_browser(self.config, self.config["login"].get(), self.config["password"].get())
+ 
+     def iter_subscription(self):
+         return self.browser.iter_subscription()
+@@ -64,11 +66,12 @@ def iter_documents(self, subscription):
+         return self.browser.iter_documents(subscription)
+ 
+     def get_document(self, _id):
+-        _, sub_id = _id.split("-", maxsplit=1)
+-        return find_object(self.iter_documents(sub_id), id=_id, error=DocumentNotFound)
++        for subscription in self.iter_subscription():
++            if _id.endswith(f"-{subscription.id}"):
++                return find_object(self.iter_documents(subscription), id=_id, error=DocumentNotFound)
++        raise DocumentNotFound()
+ 
+     def download_document(self, document):
+-        # make sure we are on the good account, or we get a 403 when download the document
+         if not isinstance(document, Document):
+             document = self.get_document(document)
+-        return self.browser.open(document.url).content
++        return self.browser.download_document(document)
+diff --git a/modules/payfit/pages.py b/modules/payfit/pages.py
+index e6ee3cc..a50a556 100644
+--- a/modules/payfit/pages.py
++++ b/modules/payfit/pages.py
+@@ -15,51 +15,123 @@
+ # You should have received a copy of the GNU Lesser General Public License
+ # along with this woob module. If not, see <http://www.gnu.org/licenses/>.
+ 
++import json
++import re
++from base64 import b64decode
++from calendar import monthrange
++from collections.abc import Iterator
++from datetime import date
++from functools import cached_property
++from typing import Any
++from urllib.parse import urlsplit
+ 
+-from woob.browser.elements import DictElement, ItemElement, method
+-from woob.browser.filters.json import Dict
+-from woob.browser.filters.standard import BrowserURL, CleanText, Date, Env, Format
+-from woob.browser.pages import JsonPage, LoggedPage
++from woob.browser.filters.standard import CleanText
++from woob.browser.pages import HTMLPage, JsonPage
+ from woob.capabilities.bill import Document, DocumentTypes, Subscription
++from woob.exceptions import BrowserUnavailable
+ 
+ 
+-class UserAccountsPage(LoggedPage, JsonPage):
+-    def iter_company_and_employee_ids(self):
+-        for element in self.doc:
+-            account = element["account"]
+-            if "employeeId" not in account:
+-                continue
+-            yield account["companyId"], account["employeeId"]
++class LoginPage(HTMLPage):
++    """A screen of PayFit's login, hosted by Auth0.
++
++    PayFit draws some screens itself, from data given in a script of the page;
++    Auth0 draws the others as ordinary forms.
++    """
++
++    CONTEXT = re.compile(r"universal_login_context\s*=[^;]*?atob\(\s*[\"']([A-Za-z0-9+/=]+)[\"']")
++
++    @cached_property
++    def context(self) -> dict[str, Any]:
++        found = self.CONTEXT.search(self.text)
++        if not found:
++            return {}
++        return json.loads(b64decode(found[1]))
++
++    @property
++    def screen(self) -> str:
++        """Name of the screen, from its address: /u/login/password is login-password."""
++        return urlsplit(self.url).path.removeprefix("/u/").strip("/").replace("/", "-")
++
++    def _get(self, *keys: str) -> Any:
++        value = self.context
++        for key in keys:
++            if not isinstance(value, dict):
++                return None
++            value = value.get(key)
++        return value
+ 
++    def get_fields(self) -> dict[str, str]:
++        """Hidden fields the screen sends back."""
++        if self.context:
++            return {"state": self._get("transaction", "state")}
++        for form in self.doc.xpath('//form[.//input[@name="state"]]'):
++            return {el.get("name"): el.get("value", "") for el in form.xpath('.//input[@type="hidden"][@name]')}
++        raise BrowserUnavailable(f"PayFit's login screen {self.screen} has no form")
+ 
+-class UserInfoPage(LoggedPage, JsonPage):
+-    @method
+-    class get_subscription(ItemElement):
+-        klass = Subscription
++    def get_error(self) -> tuple[str | None, str]:
++        """Code and text of the error the screen shows."""
++        for error in self._get("transaction", "errors") or ():
++            return error.get("code") or "unknown", error.get("message") or ""
++        for el in self.doc.xpath("//*[@data-error-code]"):
++            return el.get("data-error-code") or "unknown", CleanText(".")(el)
++        return None, ""
+ 
+-        obj_id = Format("%s-%s", Env("employee_id"), Env("company_id"))
+-        obj__employee_id = Env("employee_id")
+-        obj__company_id = Env("company_id")
+-        obj_label = Format("%s - %s", CleanText(Dict("jobName")), CleanText(Dict("companyName")))
+-        obj_subscriber = CleanText(Dict("fullName"))
+-        obj__country = CleanText(Dict("companyCountry"))
++    def has_captcha(self) -> bool:
++        return bool(
++            "captcha" in self.screen
++            or self._get("screen", "captcha")
++            or self.doc.xpath('//input[@name="captcha"] | //*[@data-captcha-provider]')
++        )
+ 
++    def can_remember_browser(self) -> bool:
++        return bool(
++            self._get("screen", "data", "show_remember_device") or self.doc.xpath('//input[@name="rememberBrowser"]')
++        )
+ 
+-class DocumentsPage(LoggedPage, JsonPage):
+-    @method
+-    class iter_documents(DictElement):
+ 
+-        class item(ItemElement):
+-            klass = Document
++class AccountsPage(JsonPage):
++    def iter_subscriptions(self) -> Iterator[Subscription]:
++        for element in self.doc:
++            account = element["account"]
++            # The other accounts administrate a company.
++            if account.get("userRole") != "employee" or not account.get("employeeId"):
++                continue
++            if element.get("isBlocked"):
++                self.logger.warning("PayFit blocks one of the accounts: it is left out")
++                continue
++
++            subscription = Subscription(f"{account['employeeId']}-{account['companyId']}")
++            company = element.get("companyInfo") or {}
++            subscription.label = company.get("name") or company.get("loginDescription") or "PayFit"
++            subscription._account = element
++            yield subscription
++
++
++class PayslipsPage(JsonPage):
++    def iter_documents(self, subscription: Subscription) -> Iterator[Document]:
++        for payslip in sorted(self.doc, key=lambda element: element["payPeriod"], reverse=True):
++            if not payslip.get("payslipFileId"):
++                continue
++            # Months are counted from January 2015, which is number 1.
++            year, month = divmod(payslip["payPeriod"] - 1, 12)
++            year, month = year + 2015, month + 1
+ 
+-            obj_id = Format("%s-%s-%s", Dict("id"), Dict("employeeId"), Dict("companyId"))
+-            obj_date = Date(Dict("createdAt"))
+-            obj_format = "pdf"
+-            obj_label = Dict("name")
+-            obj_url = BrowserURL("download", id=Dict("id"))
+-            obj_type = DocumentTypes.PAYSLIP
++            document = Document(f"{payslip['payslipFileId']}-{subscription.id}")
++            document.date = date(year, month, monthrange(year, month)[1])
++            document.label = f"Bulletin de paie {year}-{month:02}"
++            document.type = DocumentTypes.PAYSLIP
++            document.format = "pdf"
++            document._file_id = payslip["payslipFileId"]
++            document._account = subscription._account
++            yield document
+ 
+ 
+-class CategoryPage(LoggedPage, JsonPage):
+-    def get_category_id(self):
+-        return self.doc["id"]
++class FileLinkPage(JsonPage):
++    def get_link(self) -> str:
++        """Temporary address of a file, which needs no token."""
++        link = self.doc["url"]
++        if self.doc.get("signMethod") != "aws":
++            link = f"{self.browser.BASEURL}files{link}"
++        if urlsplit(link).scheme != "https":
++            raise BrowserUnavailable("PayFit gave an unexpected address for a file")
++        return link
+diff --git a/modules/payfit/requirements.txt b/modules/payfit/requirements.txt
+index 73ce112..d67542f 100644
+--- a/modules/payfit/requirements.txt
++++ b/modules/payfit/requirements.txt
+@@ -1 +1 @@
+-woob ~= 3.5
++woob ~= 3.7
+diff --git a/modules/payfit/tests/__init__.py b/modules/payfit/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/modules/payfit/tests/test_browser.py b/modules/payfit/tests/test_browser.py
+new file mode 100644
+index 0000000..608df99
+--- /dev/null
++++ b/modules/payfit/tests/test_browser.py
+@@ -0,0 +1,470 @@
++from __future__ import annotations
++
++import json
++from base64 import b64encode
++from datetime import date
++from hashlib import sha256
++from typing import Any
++from unittest import TestCase
++from unittest.mock import patch
++from urllib.parse import parse_qsl, urlencode, urlsplit
++
++import requests
++
++from woob.browser.exceptions import ClientError
++from woob.capabilities.bill import DocumentTypes
++from woob.core import WoobBase
++from woob.exceptions import (
++    ActionNeeded,
++    AuthMethodNotImplemented,
++    BrowserIncorrectPassword,
++    BrowserUnavailable,
++    CaptchaQuestion,
++    NeedInteractiveFor2FA,
++    OfflineOTPQuestion,
++    OTPSentType,
++    SentOTPQuestion,
++)
++
++from ..module import PayFitModule
++
++
++LOGIN = "login.payfit.com"
++API = "api.payfit.com"
++STORAGE = "files.example.invalid"
++PDF = b"%PDF-1.7 a payslip"
++
++
++def employee(number: int, **changes: Any) -> dict[str, Any]:
++    """An entry of the list of accounts."""
++    ids = {"companyId": f"company{number}", "employeeId": f"emp{number}"}
++    return {
++        "account": {"userRole": "employee", "collaboratorId": f"person{number}", **ids},
++        "accountInfo": {"roleName": "Employee", "locale": "fr-FR"},
++        "companyInfo": {"id": ids["companyId"], "name": f"Company {number}", "absoluteMonth": 144},
++        **changes,
++    }
++
++
++class PayFit:
++    """What PayFit answers, as seen on its public pages and in its web application."""
++
++    def __init__(self) -> None:
++        self.password = "generated-password"
++        self.code = "123456"
++        self.code_screen = ""  # e.g. mfa-email-challenge
++        self.code_again = False  # also when an employer is selected
++        self.screen: dict[str, Any] = {}  # added to the data of the e-mail screen
++        self.password_error = ("wrong-email-credentials", "Wrong email or password")
++        self.after_password = ""  # address the password screen leads to
++        self.answer: dict[str, str] = {}  # changes to the answer of the login
++        self.refresh_status = 200
++        self.employers = [employee(1)]
++        self.sign_method = "aws"
++        self.file = PDF
++        self.attempt: dict[str, str] = {}
++        self.account: dict[str, str] | None = None  # employer of the last token
++        self.renewal_forgets = False  # ... which a renewed token may lose
++        self.ignores_choice = False
++        self.month = 144
++        self.tokens = 0
++        self.lifetime = 3600
++        self.seen: list[tuple[str, str]] = []  # host and path of each request
++        self.forms: list[dict[str, str]] = []
++
++    @property
++    def paths(self) -> list[str]:
++        return [path for _, path in self.seen]
++
++    def send(self, session: requests.Session, request: requests.PreparedRequest, **options: Any) -> requests.Response:
++        url = urlsplit(str(request.url))
++        assert url.scheme == "https"
++        self.seen.append((url.netloc, url.path))
++        query = dict(parse_qsl(url.query))
++        form = dict(parse_qsl(str(request.body or "")))
++        if request.method == "POST":
++            self.forms.append(form)
++        # Each secret goes where it must, and nowhere else.
++        public = url.netloc != API or url.path.startswith("/files/custom/")
++        assert public != ("Authorization" in request.headers)
++        assert "password" not in form or url.path == "/u/login/password"
++        response = requests.Response()
++        response.request, response.url = request, str(request.url)
++        response.status_code = 200
++        if url.netloc == LOGIN:
++            assert options["allow_redirects"] is False or url.path == "/oauth/token"
++            self.login(session, url.path, query, form, response)
++        elif public:
++            assert url.netloc in (API, STORAGE)
++            response._content = self.file
++        else:
++            assert request.headers["Authorization"] == f"Bearer access-{self.tokens}"
++            company = request.headers.get("x-payfit-company-id")
++            self.api(url.path, query, company, response)
++        return response
++
++    # Login
++
++    def redirect(self, response: requests.Response, target: str) -> None:
++        response.status_code = 302
++        response._content = b""
++        response.headers["Location"] = target
++
++    def page(self, response: requests.Response, html: str, refused: bool = False) -> None:
++        if refused:
++            response.status_code = 400
++        response.headers["Content-Type"] = "text/html; charset=utf-8"
++        response._content = f"<!DOCTYPE html><html><body>{html}</body></html>".encode()
++
++    def drawn(self, response: requests.Response, *errors: tuple[str, str], **screen: Any) -> None:
++        """A screen PayFit draws itself: only data in a script."""
++        transaction = {
++            "state": "login-state",
++            "errors": [{"code": code, "message": message} for code, message in errors],
++        }
++        context = json.dumps({"transaction": transaction, "screen": screen}).encode()
++        script = f"""window.universal_login_context=JSON.parse(new TextDecoder('utf-8').decode(
++            Uint8Array.from(atob("{b64encode(context).decode()}"),c=>c.charCodeAt(0))));"""
++        self.page(response, f"<script>{script}</script>", bool(errors))
++
++    def form(self, response: requests.Response, error: str = "") -> None:
++        """A screen drawn by Auth0: an ordinary form."""
++        shown = ""
++        if error:
++            shown = f'<span data-error-code="invalid-code">{error}</span>'
++        html = f"""<form method="POST"><input type="hidden" name="state" value="login-state">
++            <input type="text" name="code">{shown}
++            <input type="checkbox" name="rememberBrowser" value="true"></form>"""
++        self.page(response, html, bool(error))
++
++    def login(
++        self,
++        session: requests.Session,
++        path: str,
++        query: dict[str, str],
++        form: dict[str, str],
++        response: requests.Response,
++    ) -> None:
++        if path == "/authorize":
++            assert query["audience"] == f"https://{API}"
++            assert query["code_challenge_method"] == "S256"
++            self.attempt = query
++            known = "auth0" in session.cookies.get_dict(LOGIN)
++            if known and self.code_again:
++                return self.redirect(response, f"/u/{self.code_screen}?state=login-state")
++            target = "/u/login/identifier"
++            if known:
++                target = "/authorize/resume"
++            return self.redirect(response, f"{target}?state=login-state")
++        if path == "/authorize/resume":
++            session.cookies.set("auth0", "session", domain=LOGIN)
++            answer = {"code": "one-time", "state": self.attempt["state"], **self.answer}
++            return self.redirect(response, f"https://app.payfit.com?{urlencode(answer)}")
++        if path == "/oauth/token":
++            return self.token(form, response)
++        if form:
++            assert form["state"] == "login-state"
++        if path == "/u/login/identifier":
++            if not form:
++                return self.drawn(response, **self.screen)
++            assert form["username"] == "someone@example.invalid"
++            return self.redirect(response, "/u/login/password?state=login-state")
++        if path == "/u/login/password":
++            if not form:
++                return self.drawn(response)
++            if form["password"] != self.password:
++                return self.drawn(response, self.password_error)
++            screen = "/authorize/resume"
++            if self.code_screen:
++                screen = "/u/mfa-detect-browser-capabilities"
++            return self.redirect(response, self.after_password or f"{screen}?state=login-state")
++        if path == "/u/mfa-detect-browser-capabilities" and form:
++            assert (form["action"], form["webauthn-available"]) == ("pick-authenticator", "false")
++            return self.redirect(response, f"/u/{self.code_screen}?state=login-state")
++        if path == f"/u/{self.code_screen}":
++            if not form:
++                return self.form(response)
++            if form["code"] != self.code:
++                return self.form(response, "The code is invalid")
++            return self.redirect(response, "/authorize/resume?state=login-state")
++        return self.page(response, '<form><input type="hidden" name="state" value="login-state"></form>')
++
++    def token(self, form: dict[str, str], response: requests.Response) -> None:
++        if form["grant_type"] == "refresh_token":
++            if self.refresh_status != 200:
++                response.status_code = self.refresh_status
++                response._content = b'{"error": "invalid_grant"}'
++                return
++            assert form["refresh_token"] == f"refresh-{self.tokens}"
++            choice = form.get("accountChoice")
++        else:
++            assert form["code"] == "one-time"
++            digest = sha256(form["code_verifier"].encode()).digest()
++            challenge = self.attempt["code_challenge"].replace("-", "+").replace("_", "/")
++            assert b64encode(digest).decode().rstrip("=") == challenge
++            choice = self.attempt.get("accountChoice")
++        # Anything but an entry of the list is ignored, without any error.
++        self.account = json.loads(choice or "{}").get("account")
++        renewed = form["grant_type"] == "refresh_token"
++        if self.ignores_choice or (renewed and self.renewal_forgets):
++            self.account = None
++        self.tokens += 1
++        tokens = {"access_token": f"access-{self.tokens}", "expires_in": self.lifetime}
++        tokens["refresh_token"] = f"refresh-{self.tokens}"
++        response._content = json.dumps(tokens).encode()
++
++    # API
++
++    def api(self, path: str, query: dict[str, str], company: object, response: requests.Response) -> None:
++        answer: Any
++        if path == "/individuals-bff/accounts":
++            admin = {"userRole": "admin", "companyId": "company1", "individualId": "someone"}
++            answer = [
++                *self.employers,
++                employee(1, account=admin),
++                employee(9, isBlocked=True),
++            ]
++            for entry in answer:
++                entry["companyInfo"]["absoluteMonth"] = self.month
++        elif self.account is None:
++            response.status_code, response.reason = 401, "Unauthorized"
++            answer = {"statusCode": 401, "message": "connected user is not an employee"}
++        elif path == "/payroll-bff/employee-space/payslip/definitive":
++            assert query == {"employeeId": self.account["employeeId"]}
++            ids = {key: self.account[key] for key in ("companyId", "employeeId")}
++            answer = [{**ids, "payPeriod": period, "payslipFileId": f"file-{period}"} for period in (132, 143)]
++            answer.append({**ids, "payPeriod": 144, "payslipFileId": None})
++        else:
++            assert company == self.account["companyId"]
++            assert query == {"attachment": "1"}
++            assert path == "/files/file/file-143/presigned-url"
++            link = "/custom/143"
++            if self.sign_method == "aws":
++                link = f"https://{STORAGE}/143"
++            answer = {"url": link, "signMethod": self.sign_method}
++        response._content = json.dumps(answer).encode()
++
++
++class PayFitTestCase(TestCase):
++    """The module, on a simulated website."""
++
++    def setUp(self) -> None:
++        self.start()
++
++    def start(self, **settings: Any) -> None:
++        """Start again with a new website."""
++        self.payfit = payfit = PayFit()
++        for name, value in settings.items():
++            setattr(payfit, name, value)
++        patcher = patch.object(requests.Session, "send", lambda *args, **options: payfit.send(*args, **options))
++        patcher.start()
++        self.addCleanup(patcher.stop)
++
++    def backend(self, password: str | None = None, *, interactive: bool = True) -> PayFitModule:
++        password = password or PayFit().password
++        backend = PayFitModule(WoobBase(), "payfit", {"login": "someone@example.invalid", "password": password})
++        if interactive:
++            backend.config["request_information"].set({})
++        return backend
++
++    def next_run(self, backend: PayFitModule) -> PayFitModule:
++        """The next run has nothing but what woob stores."""
++        state = json.loads(json.dumps(backend.browser.dump_state()))
++        self.assertNotIn("access-", str(state))
++        self.assertNotIn(self.payfit.password, str(state))
++        self.payfit.seen.clear()
++        backend = self.backend(interactive=False)
++        backend.browser.load_state(state)
++        return backend
++
++
++class TestLogin(PayFitTestCase):
++    def test_code(self) -> None:
++        for screen, question, medium in (
++            ("mfa-email-challenge", SentOTPQuestion, OTPSentType.EMAIL),
++            ("mfa-sms-challenge", SentOTPQuestion, OTPSentType.SMS),
++            ("mfa-otp-challenge", OfflineOTPQuestion, None),
++        ):
++            with self.subTest(screen):
++                self.start(code_screen=screen)
++                backend = self.backend()
++                with self.assertRaises(question) as raised:
++                    list(backend.iter_subscription())
++                self.assertEqual([field.id for field in raised.exception.fields], ["code"])
++                self.assertEqual(getattr(raised.exception, "medium_type", None), medium)
++
++                backend.config["code"].set("123 456")
++                self.assertEqual(len(list(backend.iter_subscription())), 1)
++                sent = {"state": "login-state", "code": "123456", "action": "default", "rememberBrowser": "true"}
++                self.assertEqual(self.payfit.forms[-2], sent)
++                self.assertFalse(backend.config["code"].get())  # used once
++
++    def test_unattended_run_does_not_ask_for_a_code(self) -> None:
++        self.start(code_screen="mfa-sms-challenge")
++        with self.assertRaises(NeedInteractiveFor2FA):
++            list(self.backend(interactive=False).iter_subscription())
++
++    def test_wrong_code(self) -> None:
++        self.start(code_screen="mfa-otp-challenge")
++        backend = self.backend()
++        with self.assertRaises(OfflineOTPQuestion):
++            list(backend.iter_subscription())
++        for code, message in (("654321", "The code is invalid"), ("123456", "no longer waits")):
++            backend.config["code"].set(code)
++            with self.assertRaisesRegex(BrowserIncorrectPassword, message) as raised:
++                list(backend.iter_subscription())
++            self.assertEqual(raised.exception.bad_fields, ["code"])
++        with self.assertRaises(OfflineOTPQuestion):  # a new login works
++            list(backend.iter_subscription())
++
++    def test_refused_password(self) -> None:
++        for code, expected in (
++            ("wrong-email-credentials", BrowserIncorrectPassword),
++            ("user-blocked", ActionNeeded),
++            ("password-breached", ActionNeeded),
++            ("custom-script-error-code", BrowserUnavailable),
++        ):
++            with self.subTest(code):
++                self.start(password_error=(code, "Text shown"))
++                with self.assertRaisesRegex(expected, "Text shown"):
++                    list(self.backend("other-password").iter_subscription())
++
++    def test_captcha(self) -> None:
++        self.start(screen={"captcha": {"provider": "auth0", "image": "data:"}})
++        with self.assertRaises(CaptchaQuestion):
++            list(self.backend().iter_subscription())
++        self.assertEqual(self.payfit.forms, [])  # nothing was sent
++
++    def test_unsupported_logins(self) -> None:
++        for address, expected, text in (
++            ("/u/mfa-push-challenge-push?state=s", AuthMethodNotImplemented, "mfa-push-challenge-push"),
++            ("/u/mfa-otp-enrollment-qr?state=s", ActionNeeded, "set up"),
++            ("https://accounts.example.invalid/sso", AuthMethodNotImplemented, "accounts.example"),
++        ):
++            with self.subTest(address):
++                self.start(after_password=address)
++                with self.assertRaisesRegex(expected, text):
++                    list(self.backend().iter_subscription())
++
++    def test_unexpected_end_of_login(self) -> None:
++        for answer in ({"state": "someone-else"}, {"error": "access_denied", "error_description": "No"}):
++            with self.subTest(answer):
++                self.start(answer=answer)
++                with self.assertRaises(BrowserUnavailable):
++                    list(self.backend().iter_subscription())
++                self.assertNotIn("/oauth/token", self.payfit.paths)
++
++
++class TestSession(PayFitTestCase):
++    def test_next_run_needs_no_login(self) -> None:
++        self.start(code_screen="mfa-sms-challenge")
++        backend = self.backend()
++        with self.assertRaises(SentOTPQuestion):
++            list(backend.iter_subscription())
++        backend.config["code"].set(self.payfit.code)
++        (subscription,) = backend.iter_subscription()
++        list(backend.iter_documents(subscription))
++
++        backend = self.next_run(backend)
++        (subscription,) = backend.iter_subscription()
++        self.assertEqual(len(list(backend.iter_documents(subscription))), 2)
++        self.assertEqual([path for host, path in self.payfit.seen if host == LOGIN], ["/oauth/token"])
++
++    def test_next_month(self) -> None:
++        """Neither the month in the account nor a token without employer asks for a password."""
++        for forgets in (False, True):
++            with self.subTest(forgets=forgets):
++                self.start(renewal_forgets=forgets)
++                backend = self.backend()
++                (subscription,) = backend.iter_subscription()
++                list(backend.iter_documents(subscription))
++                self.payfit.month += 1
++
++                backend = self.next_run(backend)
++                (subscription,) = backend.iter_subscription()
++                self.assertEqual(len(list(backend.iter_documents(subscription))), 2)
++                self.assertEqual("/authorize" in self.payfit.paths, forgets)
++                self.assertNotIn("/u/login/password", self.payfit.paths)
++
++    def test_expired_token_is_renewed(self) -> None:
++        self.start(lifetime=30)  # too short to be used safely
++        backend = self.backend()
++        (subscription,) = backend.iter_subscription()
++        list(backend.iter_documents(subscription))
++        self.assertEqual(self.payfit.paths.count("/u/login/password"), 2)  # shown, sent: one login only
++        self.assertEqual(self.payfit.tokens, 3)  # login, renewed, employer selected
++
++    def test_expired_session(self) -> None:
++        backend = self.backend()
++        list(backend.iter_subscription())
++        self.payfit.refresh_status = 403
++        backend = self.next_run(backend)
++        backend.browser.session.cookies.clear()
++        self.assertEqual(len(list(backend.iter_subscription())), 1)
++        self.assertEqual(self.payfit.paths.count("/u/login/password"), 2)
++
++    def test_a_temporary_failure_keeps_the_session(self) -> None:
++        backend = self.backend()
++        list(backend.iter_subscription())
++        self.payfit.refresh_status = 429
++        backend = self.next_run(backend)
++        with self.assertRaises(ClientError):
++            list(backend.iter_subscription())
++        self.assertEqual(backend.browser.refresh_token, "refresh-1")
++
++
++class TestDocuments(PayFitTestCase):
++    def test_documents(self) -> None:
++        backend = self.backend(interactive=False)  # no code asked: nobody needed
++        (subscription,) = backend.iter_subscription()
++        self.assertEqual((subscription.id, subscription.label), ("emp1-company1", "Company 1"))
++
++        latest, oldest = backend.iter_documents(subscription)
++        self.assertEqual(latest.id, "file-143-emp1-company1")
++        self.assertEqual((latest.date, latest.label), (date(2026, 11, 30), "Bulletin de paie 2026-11"))
++        self.assertEqual((latest.type, latest.format), (DocumentTypes.PAYSLIP, "pdf"))
++        self.assertEqual(oldest.date, date(2025, 12, 31))
++        self.assertEqual(backend.download_document(latest), PDF)
++        self.assertEqual(backend.download_document(latest.id), PDF)
++
++    def test_several_employers(self) -> None:
++        self.start(employers=[employee(1), employee(2)])
++        backend = self.backend()
++        for subscription in backend.iter_subscription():
++            document = next(iter(backend.iter_documents(subscription)))
++            self.assertTrue(document.id.endswith(subscription.id))
++            self.assertEqual(backend.download_document(document), PDF)
++        self.assertEqual(self.payfit.account, employee(2)["account"])
++        self.assertEqual(backend.get_document("file-132-emp1-company1").date, date(2025, 12, 31))
++        self.assertEqual(self.payfit.paths.count("/u/login/password"), 2)  # shown, sent: one login only
++
++    def test_code_asked_again_for_an_employer(self) -> None:
++        self.start(code_screen="mfa-email-challenge", code_again=True)
++        backend = self.backend()
++        with self.assertRaises(SentOTPQuestion):
++            list(backend.iter_subscription())
++        backend.config["code"].set(self.payfit.code)
++        (subscription,) = backend.iter_subscription()
++        with self.assertRaises(SentOTPQuestion):
++            backend.iter_documents(subscription)
++        backend.config["code"].set(self.payfit.code)
++        self.assertEqual(len(list(backend.iter_documents(subscription))), 2)
++
++    def test_employee_space_closed(self) -> None:
++        self.start(ignores_choice=True)
++        backend = self.backend()
++        (subscription,) = backend.iter_subscription()
++        with self.assertRaisesRegex(BrowserUnavailable, "does not open the space"):
++            backend.iter_documents(subscription)
++
++    def test_files(self) -> None:
++        backend = self.backend()
++        (subscription,) = backend.iter_subscription()
++        document = next(iter(backend.iter_documents(subscription)))
++        self.payfit.sign_method = "custom"
++        self.assertEqual(backend.download_document(document), PDF)
++        self.assertEqual(self.payfit.seen[-1], (API, "/files/custom/143"))
++
++        self.payfit.file = b"<Error>expired</Error>"
++        with self.assertRaisesRegex(BrowserUnavailable, "PDF"):
++            backend.download_document(document)
