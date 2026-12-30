@@ -24,12 +24,18 @@ if [[ -e "$backup" ]]; then
   exit 1
 fi
 
-read -rsp "Passphrase for the backup of the key (12 characters or more): " passphrase && echo
-read -rsp "Same passphrase again: " again && echo
-if [[ "$passphrase" != "$again" || ${#passphrase} -lt 12 ]]; then
-  echo "error: the passphrases differ or are too short" >&2
-  exit 1
-fi
+while true; do
+  read -rsp "Passphrase for the backup of the key (12 characters or more): " passphrase || exit 1
+  echo
+  if ((${#passphrase} < 12)); then
+    echo "Too short: at least 12 characters are needed. Nothing was created, try again."
+    continue
+  fi
+  read -rsp "Same passphrase again: " again || exit 1
+  echo
+  [[ "$passphrase" != "$again" ]] || break
+  echo "The two passphrases differ. Nothing was created, try again."
+done
 
 GNUPGHOME="$(mktemp -d)"
 export GNUPGHOME
